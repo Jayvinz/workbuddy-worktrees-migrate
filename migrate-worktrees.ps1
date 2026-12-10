@@ -1,0 +1,677 @@
+﻿<#
+.SYNOPSIS
+    WorkBuddy Worktrees 目录迁移工具（Windows）
+
+.DESCRIPTION
+    WorkBuddy 把任务 worktree 固定放在 %USERPROFILE%\WorkBuddy\Worktrees，
+    且没有提供修改位置的设置项。本脚本通过「目录联接（Junction）」把该路径
+    重定向到其他磁盘，程序侧无需任何改动。
+
+    流程：检测进程 -> 选盘 -> 复制 -> 逐项校验 -> 原目录改名 -> 建联接 -> 清理。
+
+.PARAMETER SourcePath
+    源目录，一般不用改。
+
+.PARAMETER TargetRoot
+    目标目录（最终存放 Worktrees 的完整路径）。指定后跳过交互选盘，
+    例如 D:\WorkBuddyData\Worktrees
+
+.PARAMETER Restore
+    还原模式：把数据从联接目标搬回 C 盘，并删除联接。
+
+.PARAMETER Force
+    跳过所有确认提示。
+
+.PARAMETER DryRun
+    只做检查与统计，不复制、不改动任何文件。
+
+.PARAMETER Repair
+    修复模式：只删除悬空/损坏的目录联接，不搬运任何数据。
+
+.PARAMETER SkipProcessCheck
+    跳过 WorkBuddy 进程检查（仅供自动化测试使用，正常使用不要加）。
+
+.EXAMPLE
+    .\migrate-worktrees.ps1
+    交互式迁移，会列出所有磁盘供选择。
+
+.EXAMPLE
+    .\migrate-worktrees.ps1 -DryRun
+    只体检，看迁移后能省多少空间。
+
+.EXAMPLE
+    .\migrate-worktrees.ps1 -Restore
+    把数据搬回 C 盘并恢复成普通目录。
+#>
+[CmdletBinding()]
+param(
+    [string]$SourcePath = (Join-Path $env:USERPROFILE 'WorkBuddy\Worktrees'),
+    [string]$TargetRoot,
+    [switch]$Restore,
+    [switch]$Force,
+    [switch]$DryRun,
+    [switch]$Repair,
+    [switch]$SkipProcessCheck
+)
+
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+
+$script:LogFile = Join-Path $env:TEMP ('wb-worktrees-migrate-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+# ---------------------------------------------------------------- 输出与日志
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    try {
+        $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message
+        Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+    } catch { }
+}
+
+# 统一往控制台写一行，color 为 $null 时用默认色
+# 注意：输出被重定向时 Write-Host 不写换行，多行会粘连，这里分情况处理
+function Write-Line {
+    param([string]$Message = '', $Color = $null)
+    try {
+        if ([Console]::IsOutputRedirected) {
+            [Console]::Out.WriteLine($Message)
+            return
+        }
+        if ($null -ne $Color) { Write-Host $Message -ForegroundColor $Color }
+        else { Write-Host $Message }
+    } catch {
+        # 某些宿主下 Write-Host 不可用，退回标准输出流
+        [Console]::Out.WriteLine($Message)
+    }
+}
+
+function Say {
+    param([string]$Message = '')
+    Write-Line $Message
+    Write-Log $Message
+}
+function Ok {
+    param([string]$Message)
+    Write-Line $Message Green
+    Write-Log $Message
+}
+function Warn {
+    param([string]$Message)
+    Write-Line $Message Yellow
+    Write-Log $Message 'WARN'
+}
+function Fail {
+    param([string]$Message)
+    Write-Line $Message Red
+    Write-Log $Message 'ERROR'
+}
+function Step {
+    param([string]$Message)
+    Write-Line ''
+    Write-Line ('== ' + $Message) Cyan
+    Write-Log ''
+    Write-Log ('== ' + $Message)
+}
+
+# ---------------------------------------------------------------- 基础工具
+
+function Format-Size {
+    param([double]$Bytes)
+    if ($Bytes -ge 1TB) { return ('{0:N2} TB' -f ($Bytes / 1TB)) }
+    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N0} KB' -f ($Bytes / 1KB)) }
+    return ('{0} B' -f [int]$Bytes)
+}
+
+# 用 .NET 枚举，兼容超过 260 字符的长路径
+function Get-TreeStats {
+    param([string]$Path)
+    $count = 0
+    $bytes = [long]0
+    if (-not [System.IO.Directory]::Exists($Path)) {
+        return [pscustomobject]@{ Count = 0; Bytes = [long]0 }
+    }
+    try {
+        foreach ($f in [System.IO.Directory]::EnumerateFiles($Path, '*', [System.IO.SearchOption]::AllDirectories)) {
+            $count++
+            try { $bytes += ([System.IO.FileInfo]::new($f)).Length } catch { }
+        }
+    } catch {
+        Write-Log "Get-TreeStats 部分失败: $($_.Exception.Message)" 'WARN'
+    }
+    return [pscustomobject]@{ Count = $count; Bytes = $bytes }
+}
+
+function Test-IsRedirect {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $false }
+    if ($item.LinkType -eq 'Junction') { return $true }
+    # 兼容 Junction / SymbolicLink 以及部分环境拿不到 LinkType 的情况
+    return -not [string]::IsNullOrWhiteSpace(($item.Target -join ''))
+}
+
+function Get-RedirectTarget {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($null -eq $item.Target) { return $null }
+    return @($item.Target)[0]
+}
+
+function New-DirJunction {
+    param([string]$Link, [string]$Target)
+    $null = New-Item -ItemType Junction -Path $Link -Target $Target -ErrorAction Stop
+}
+
+# 只删联接本身，绝不触碰目标目录里的真实文件
+function Remove-DirJunction {
+    param([string]$Path)
+    if (-not (Test-IsRedirect $Path)) {
+        throw "安全检查未通过：$Path 不是目录联接，已拒绝删除。"
+    }
+    [System.IO.Directory]::Delete($Path, $false)
+}
+
+function Remove-RealDirectory {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if ([bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "安全检查未通过：$Path 是联接/符号链接，已拒绝递归删除。"
+    }
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Log "Remove-Item 失败，改用 .NET 删除: $($_.Exception.Message)" 'WARN'
+        [System.IO.Directory]::Delete($Path, $true)
+    }
+}
+
+function Get-WbProcesses {
+    Get-Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -match '^(WorkBuddy|workbuddy-)' } |
+        Sort-Object ProcessName, Id
+}
+
+function Confirm-Action {
+    param([string]$Question, [string]$Default = 'n')
+    if ($Force) { Write-Log "Force 模式，自动确认: $Question"; return $true }
+    while ($true) {
+        $hint = if ($Default -eq 'y') { '[Y/n]' } else { '[y/N]' }
+        $ans = Read-Host ("$Question $hint")
+        if ([string]::IsNullOrWhiteSpace($ans)) { $ans = $Default }
+        switch ($ans.Trim().ToLower()) {
+            'y' { return $true }
+            'yes' { return $true }
+            'n' { return $false }
+            'no' { return $false }
+            default { Warn '请输入 y 或 n' }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- 进程检查
+
+function Assert-WbExited {
+    if ($SkipProcessCheck) {
+        Warn '已跳过 WorkBuddy 进程检查（-SkipProcessCheck）'
+        return
+    }
+
+    $inWbTerminal = [bool]($env:CODEBUDDY_SESSION_ID -or $env:WORKBUDDY_STARTUP_PID)
+    if ($inWbTerminal) {
+        Warn '注意：当前终端看起来是 WorkBuddy 内置终端。'
+        Warn '退出 WorkBuddy 会连带结束这个窗口，脚本也会中断。'
+        Warn '建议改用「Windows Terminal」或独立 PowerShell 窗口重新运行本脚本。'
+        Say ''
+        if (-not (Confirm-Action '仍要在此终端继续吗？' 'n')) {
+            throw '已取消。请换到外部终端重试。'
+        }
+    }
+
+    $round = 0
+    while ($true) {
+        $round++
+        if ($round -gt 30) { throw '等待退出超时，已放弃。' }
+        $procs = @(Get-WbProcesses)
+        if ($procs.Count -eq 0) {
+            Ok 'WorkBuddy 已完全退出，文件未被占用。'
+            return
+        }
+        Warn ('检测到 {0} 个 WorkBuddy 相关进程仍在运行：' -f $procs.Count)
+        $procs | Select-Object -First 12 |
+            ForEach-Object { Say ('   PID {0,-7} {1}' -f $_.Id, $_.ProcessName) }
+        if ($procs.Count -gt 12) { Say ('   ... 另有 {0} 个' -f ($procs.Count - 12)) }
+        Say ''
+        Say '请先完全退出 WorkBuddy（包括右下角托盘图标：右键 -> 退出），再回来继续。'
+        Say '  直接回车 = 重新检测'
+        Say '  输入 s   = 强制结束上述进程（可能有未保存内容丢失）'
+        Say '  输入 q   = 取消迁移'
+        $ans = Read-Host '你的选择'
+        switch ($ans.Trim().ToLower()) {
+            'q' { throw '已取消。' }
+            's' {
+                if (Confirm-Action '确定强制结束这些进程吗？' 'n') {
+                    $procs | ForEach-Object {
+                        try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Log "已结束 PID $($_.Id) $($_.ProcessName)" }
+                        catch { Write-Log "结束 PID $($_.Id) 失败: $($_.Exception.Message)" 'WARN' }
+                    }
+                    Start-Sleep -Seconds 2
+                }
+            }
+            default { }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- 选盘
+
+function Select-TargetPath {
+    param([string]$SourcePath, [long]$NeededBytes)
+
+    $srcDrive = (Split-Path -Qualifier $SourcePath).TrimEnd(':', '\', '/')
+    $drives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Sort-Object DeviceID)
+
+    Say ''
+    Say '本机磁盘：'
+    Say ('  {0}  {1}  {2}  {3}  {4}' -f '序号'.PadRight(4), '盘符'.PadRight(4), '可用'.PadLeft(10), '总容量'.PadLeft(10), '卷标 / 备注')
+    Say ('  ' + ('-' * 66))
+    $i = 0
+    $map = @{}
+    foreach ($d in $drives) {
+        $i++
+        $map[[string]$i] = $d.DeviceID
+        $label = if ($d.VolumeName) { $d.VolumeName } else { '-' }
+        $note = @()
+        if ($d.DeviceID.TrimEnd(':') -eq $srcDrive) { $note += '当前盘' }
+        if ($d.FreeSpace -lt $NeededBytes) { $note += '空间不足' }
+        $noteText = ($note -join ' / ')
+        $tail = if ($noteText) { "$label  [$noteText]" } else { $label }
+        Say ('  {0}  {1}  {2}  {3}  {4}' -f ([string]$i).PadRight(4), $d.DeviceID.PadRight(4),
+            (Format-Size $d.FreeSpace).PadLeft(10), (Format-Size $d.Size).PadLeft(10), $tail)    }
+    Say ''
+    Say ('  需要空间：{0}（含 5% 余量）' -f (Format-Size $NeededBytes))
+    Say '  输入序号选择磁盘；输入 0 手动指定完整路径；输入 q 取消'
+
+    while ($true) {
+        $ans = (Read-Host '请选择').Trim()
+        if ($ans -eq 'q') { throw '已取消。' }
+        if ($ans -eq '0') {
+            $p = (Read-Host '请输入目标目录完整路径（例如 D:\WorkBuddyData\Worktrees）').Trim().Trim('"')
+            if ([string]::IsNullOrWhiteSpace($p)) { Warn '路径不能为空'; continue }
+            return $p
+        }
+        if ($map.ContainsKey($ans)) {
+            $dev = $map[$ans]
+            return (Join-Path ($dev + '\') 'WorkBuddyData\Worktrees')
+        }
+        Warn '无效选项，请重新输入'
+    }
+}
+
+function Assert-TargetOk {
+    param([string]$SourcePath, [string]$TargetPath, [long]$NeededBytes)
+
+    $srcFull = [System.IO.Path]::GetFullPath($SourcePath).TrimEnd('\')
+    $dstFull = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+
+    if ($dstFull.Equals($srcFull, [StringComparison]::OrdinalIgnoreCase)) {
+        throw '目标路径不能与源路径相同。'
+    }
+    if ($dstFull.StartsWith($srcFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw '目标路径不能位于源目录内部。'
+    }
+    if ($srcFull.StartsWith($dstFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw '源目录不能位于目标路径内部。'
+    }
+
+    $dstDriveLetter = [System.IO.Path]::GetPathRoot($dstFull)
+    if ([string]::IsNullOrWhiteSpace($dstDriveLetter)) { throw '目标路径必须是绝对路径。' }
+    $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($dstDriveLetter.TrimEnd('\'))'"
+    if (-not $disk) { throw "目标盘 $dstDriveLetter 不存在。" }
+    if ($disk.DriveType -ne 3) { throw '目标必须是本地固定磁盘。' }
+
+    if ($disk.FreeSpace -lt $NeededBytes) {
+        throw ('目标盘可用空间不足：需要 {0}，实际可用 {1}。' -f (Format-Size $NeededBytes), (Format-Size $disk.FreeSpace))
+    }
+    return $disk
+}
+
+# ---------------------------------------------------------------- 复制与校验
+
+function Invoke-RobocopyChecked {
+    param([string]$Src, [string]$Dst)
+    $rcArgs = @($Src, $Dst, '/E', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/MT:8')
+    $null = & robocopy @rcArgs 2>&1
+    $code = $LASTEXITCODE
+    Write-Log "robocopy '$Src' -> '$Dst' exit=$code"
+    if ($code -ge 8) { throw "robocopy 复制失败（退出码 $code）。" }
+}
+
+function Assert-CopyMatches {
+    param([string]$Src, [string]$Dst)
+    $a = Get-TreeStats $Src
+    $b = Get-TreeStats $Dst
+    Say ('  源目录：{0} 个文件 / {1}' -f $a.Count, (Format-Size $a.Bytes))
+    Say ('  目标  ：{0} 个文件 / {1}' -f $b.Count, (Format-Size $b.Bytes))
+    if ($a.Count -ne $b.Count) { throw "文件数量不一致（源 $($a.Count)，目标 $($b.Count)），已中止。" }
+    if ([math]::Abs($a.Bytes - $b.Bytes) -ge 1) { throw "总字节数不一致（源 $($a.Bytes)，目标 $($b.Bytes)），已中止。" }
+    Ok '  校验通过：文件数与总字节完全一致。'
+}
+
+# ---------------------------------------------------------------- 迁移主流程
+
+function Invoke-Migrate {
+    Step '1/6 检查源目录'
+    $isRedirect = Test-IsRedirect $SourcePath
+    $srcExists = Test-Path -LiteralPath $SourcePath
+
+    if ($isRedirect -and -not $Restore) {
+        $cur = Get-RedirectTarget $SourcePath
+        if ([string]::IsNullOrWhiteSpace($cur) -or -not (Test-Path -LiteralPath $cur)) {
+            Warn '检测到异常状态：源目录是目录联接，但它指向的目标已经不存在（悬空联接）。'
+            Say ('  联接指向：{0}' -f $cur)
+            Say ''
+            Say '  这会让 WorkBuddy 无法创建新的 worktree，需要先修复。'
+            Say '  修复方式（任选其一）：'
+            Say '    1) 重新运行本脚本，加 -Repair 参数，自动删除悬空联接'
+            Say '    2) 把数据从备份恢复回原位置后，删除该联接'
+            Say ''
+            if ($Force -or (Confirm-Action '现在就删除这个悬空联接吗？（不会影响任何真实文件）' 'n')) {
+                Remove-DirJunction $SourcePath
+                Ok '  已删除悬空联接，源目录已不存在。'
+                Say '  请重新运行本脚本完成迁移，或用备份恢复数据。'
+            }
+            return
+        }
+        Warn "源目录已经是目录联接，当前指向：$cur"
+        Say ''
+        Say '这通常说明迁移已经完成过，无需重复执行。'
+        Say '如果要换到别的盘，请按下面两步操作：'
+        Say '  1) .\migrate-worktrees.ps1 -Restore     先搬回系统盘'
+        Say '  2) .\migrate-worktrees.ps1              再迁移到新盘'
+        Say ''
+        Say ('  当前实际占用统计（目标盘）：')
+        $curStats = Get-TreeStats $cur
+        Say ('    {0} 个文件 / {1}' -f $curStats.Count, (Format-Size $curStats.Bytes))
+        return
+    }
+
+    $stats = [pscustomobject]@{ Count = 0; Bytes = [long]0 }
+    if ($srcExists -and -not $isRedirect) {
+        Say '  统计现有文件，请稍候...'
+        $stats = Get-TreeStats $SourcePath
+        Ok ('  源目录：{0}' -f $SourcePath)
+        Say ('  现有 {0} 个文件，共 {1}' -f $stats.Count, (Format-Size $stats.Bytes))
+    } elseif (-not $srcExists) {
+        Warn '  源目录不存在，将只创建目录联接（没有历史文件需要迁移）。'
+    }
+
+    $needed = [long]($stats.Bytes * 1.05) + 200MB
+
+    Step '2/6 选择目标磁盘'
+    $target = $TargetRoot
+    if ([string]::IsNullOrWhiteSpace($target)) {
+        $target = Select-TargetPath -SourcePath $SourcePath -NeededBytes $needed
+    } else {
+        Say "  已指定目标：$target"
+    }
+    $target = $target.Trim().Trim('"').TrimEnd('\')
+    $disk = Assert-TargetOk -SourcePath $SourcePath -TargetPath $target -NeededBytes $needed
+
+    Step '3/6 确认迁移方案'
+    Say ('  源目录    ：{0}' -f $SourcePath)
+    Say ('  目标目录  ：{0}' -f $target)
+    Say ('  迁移数据  ：{0} 个文件 / {1}' -f $stats.Count, (Format-Size $stats.Bytes))
+    Say ('  需要空间  ：{0}（含 5% 余量）' -f (Format-Size $needed))
+    Say ('  目标盘可用：{0}' -f (Format-Size $disk.FreeSpace))
+    Say ''
+    Say '  执行内容：复制全部文件 -> 逐项校验 -> 原目录改名备份 -> 建立目录联接 -> 询问是否删除备份'
+    Say '  迁移后 WorkBuddy 仍按原路径读写，实际数据落在目标盘。'
+
+    if ($DryRun) {
+        Say ''
+        Ok '这是 -DryRun 体检模式，未做任何改动。'
+        Ok ('迁移完成后可释放系统盘 {0} 空间。' -f (Format-Size $stats.Bytes))
+        return
+    }
+
+    Step '4/6 检查 WorkBuddy 进程'
+    Assert-WbExited
+
+    if (-not (Confirm-Action '确认开始迁移吗？' 'n')) { throw '已取消。' }
+
+    Step '5/6 复制文件'
+    if (-not (Test-Path -LiteralPath $target)) {
+        $null = New-Item -ItemType Directory -Path $target -Force
+        Say "  已创建目标目录：$target"
+    } else {
+        $existing = Get-TreeStats $target
+        if ($existing.Count -gt 0) {
+            Warn ('  目标目录已存在且非空：{0} 个文件 / {1}' -f $existing.Count, (Format-Size $existing.Bytes))
+            Warn '  如果把源文件合并进去，两边内容会混在一起，可能导致 worktree 状态错乱。'
+            Say ''
+            Say '  建议改用一个新的空目录，或选择下面其中一种处理方式：'
+            Say '    a) 取消本次操作，换一个目标路径'
+            Say '    b) 把已有目标目录改名保留，再继续（推荐）'
+            Say '    c) 忽略风险，直接合并（不推荐）'
+            $pick = if ($Force) { 'c' } else { (Read-Host '  请选择 [a/b/c]').Trim().ToLower() }
+            switch ($pick) {
+                'a' { throw '已取消。' }
+                'b' {
+                    $aside = "$target.old-$($script:Stamp)"
+                    Rename-Item -LiteralPath $target -NewName (Split-Path -Leaf $aside) -ErrorAction Stop
+                    Say "  已把原有内容改名为：$aside"
+                    $null = New-Item -ItemType Directory -Path $target -Force
+                }
+                'c' {
+                    Warn '  将执行合并复制。'
+                    if (-not (Confirm-Action '  确定继续吗？' 'n')) { throw '已取消。' }
+                }
+                default { throw '已取消。' }
+            }
+        }
+    }
+
+    $start = Get-Date
+    Invoke-RobocopyChecked -Src $SourcePath -Dst $target
+    $elapsed = (Get-Date) - $start
+    Ok ('  复制完成，耗时 {0:N0} 秒。' -f $elapsed.TotalSeconds)
+
+    Say ''
+    Say '  校验中...'
+    Assert-CopyMatches -Src $SourcePath -Dst $target
+
+    Step '6/6 切换为目录联接'
+    if (-not $srcExists) {
+        New-DirJunction -Link $SourcePath -Target $target
+        Ok "  已创建目录联接：$SourcePath -> $target"
+    } else {
+        $backup = "$SourcePath.old-$($script:Stamp)"
+        if (Test-Path -LiteralPath $backup) { throw "备份目录已存在：$backup" }
+        Rename-Item -LiteralPath $SourcePath -NewName (Split-Path -Leaf $backup) -ErrorAction Stop
+        Say "  原目录已改名为：$backup"
+        try {
+            New-DirJunction -Link $SourcePath -Target $target
+            Ok "  已创建目录联接：$SourcePath -> $target"
+        } catch {
+            Fail ('  创建联接失败：' + $_.Exception.Message)
+            Warn '  正在回滚...'
+            Rename-Item -LiteralPath $backup -NewName (Split-Path -Leaf $SourcePath) -ErrorAction SilentlyContinue
+            Warn '  已把原目录改回，数据未丢失。目标盘的副本保留在：'
+            Warn "  $target"
+            throw
+        }
+
+        Say ''
+        if (Confirm-Action "是否删除 C 盘上的旧备份目录？`n  $backup`n  （选择 n 可先保留，确认无误后自行删除）" 'y') {
+            $null = Remove-RealDirectory $backup
+            Ok "  已删除旧备份，释放 $(Format-Size $stats.Bytes)。"
+        } else {
+            Warn "  已保留旧备份：$backup"
+            Warn '  它占用着系统盘空间，确认迁移无误后请手动删除。'
+        }
+    }
+
+    # 抽样验证：联接下的 worktree 仍能被 git 正常识别
+    if ($null -ne (Get-Command git -ErrorAction SilentlyContinue)) {
+        $sample = Get-ChildItem -LiteralPath $SourcePath -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue } |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.git') } |
+            Select-Object -First 1
+        if ($sample) {
+            Say ''
+            Say ("  抽样验证：$($sample.Name)")
+            Push-Location $sample.FullName
+            try {
+                $null = & git status --porcelain 2>&1
+                if ($LASTEXITCODE -eq 0) { Ok '  git 在该 worktree 中工作正常。' }
+                else { Warn '  git 读取该 worktree 失败，请检查。' }
+            } catch { Warn ('  git 调用异常：' + $_.Exception.Message) }
+            finally { Pop-Location }
+        }
+    }
+
+    Step '完成'
+    $cdrv = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$((Split-Path -Qualifier $SourcePath).TrimEnd('\'))'"
+    Ok ('  {0} 现在可用空间：{1}' -f (Split-Path -Qualifier $SourcePath), (Format-Size $cdrv.FreeSpace))
+    Say "  日志：$($script:LogFile)"
+    Say ''
+    Say '现在可以重新启动 WorkBuddy 了。'
+    Say '以后要换盘：先 -Restore 还原，再重新运行本脚本。'
+}
+
+# ---------------------------------------------------------------- 还原流程
+
+function Invoke-Restore {
+    Step '1/5 检查当前状态'
+    if (-not (Test-IsRedirect $SourcePath)) {
+        if (-not (Test-Path -LiteralPath $SourcePath)) { throw '源目录不存在，无需还原。' }
+        Ok '  源目录是普通目录，未做过迁移，无需还原。'
+        return
+    }
+    $cur = Get-RedirectTarget $SourcePath
+    Ok ('  源目录是目录联接，当前指向：{0}' -f $cur)
+
+    if ([string]::IsNullOrWhiteSpace($cur) -or -not (Test-Path -LiteralPath $cur)) {
+        Warn '  但该联接指向的目标已经不存在（悬空联接），没有数据可以搬回。'
+        Say '  如果数据在别处还有备份，请手动复制回源位置；否则只能删除联接重建。'
+        Say ''
+        if ($Force -or (Confirm-Action '  删除这个悬空联接吗？（不会影响任何真实文件）' 'n')) {
+            Remove-DirJunction $SourcePath
+            Ok '  已删除悬空联接。源目录已不存在，WorkBuddy 下次启动会自动重建。'
+        }
+        return
+    }
+
+    Step '2/5 统计'
+    $stats = Get-TreeStats $cur
+    Say ('  待搬回 {0} 个文件，共 {1}' -f $stats.Count, (Format-Size $stats.Bytes))
+    $needDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$((Split-Path -Qualifier $SourcePath).TrimEnd('\'))'"
+    $need = [long]($stats.Bytes * 1.05) + 200MB
+    if ($needDisk.FreeSpace -lt $need) {
+        throw ('{0} 盘空间不足：需要 {1}，可用 {2}。' -f $needDisk.DeviceID, (Format-Size $need), (Format-Size $needDisk.FreeSpace))
+    }
+    Ok ('  空间充足（需要 {0}，可用 {1}）' -f (Format-Size $need), (Format-Size $needDisk.FreeSpace))
+
+    Step '3/5 确认'
+    Say ('  数据将从：{0}' -f $cur)
+    Say ('  搬回至  ：{0}' -f $SourcePath)
+    if ($DryRun) { Say ''; Ok '这是 -DryRun 体检模式，未做任何改动。'; return }
+    if (-not (Confirm-Action '确认还原吗？' 'n')) { throw '已取消。' }
+
+    Step '4/5 检查 WorkBuddy 进程'
+    Assert-WbExited
+
+    Step '5/5 搬运并恢复'
+    $stage = "$SourcePath.restore-$($script:Stamp)"
+    Say "  暂存到：$stage"
+    $null = New-Item -ItemType Directory -Path $stage -Force
+    Invoke-RobocopyChecked -Src $cur -Dst $stage
+    Say '  校验中...'
+    Assert-CopyMatches -Src $cur -Dst $stage
+
+    Remove-DirJunction $SourcePath
+    Say '  已删除目录联接'
+    Rename-Item -LiteralPath $stage -NewName (Split-Path -Leaf $SourcePath) -ErrorAction Stop
+    Ok "  已恢复为普通目录：$SourcePath"
+
+    Say ''
+    if (Confirm-Action "是否删除目标盘上的原数据？`n  $cur" 'n') {
+        $null = Remove-RealDirectory $cur
+        Ok '  已删除目标盘原数据。'
+    } else {
+        Warn "  已保留：$cur"
+    }
+
+    Say ''
+    Ok '还原完成，可以重新启动 WorkBuddy。'
+    Say "  日志：$($script:LogFile)"
+}
+
+# ---------------------------------------------------------------- 修复流程
+
+function Invoke-Repair {
+    Step '1/3 检查联接状态'
+    $exists = Test-Path -LiteralPath $SourcePath
+    if (-not $exists) {
+        Ok '  源目录不存在（未做过迁移，或联接已被删除），无需修复。'
+        Say '  可直接运行本脚本进行迁移。'
+        return
+    }
+    if (-not (Test-IsRedirect $SourcePath)) {
+        Ok '  源目录是普通目录，状态正常，无需修复。'
+        return
+    }
+
+    $cur = Get-RedirectTarget $SourcePath
+    $targetOk = (-not [string]::IsNullOrWhiteSpace($cur)) -and (Test-Path -LiteralPath $cur)
+    if ($targetOk) {
+        Ok ('  联接状态正常，指向：{0}' -f $cur)
+        $s = Get-TreeStats $cur
+        Say ('  其中 {0} 个文件 / {1}' -f $s.Count, (Format-Size $s.Bytes))
+        Say '  无需修复。如需换盘，请用 -Restore 还原后再迁移。'
+        return
+    }
+
+    Warn ('  悬空联接：指向的目标不存在（{0}）' -f $cur)
+    Say ''
+    Say '  说明：这种状态下 WorkBuddy 新建 worktree 会失败。'
+    Say '  修复 = 只删除联接本身，不会删除任何真实文件。'
+    if ($DryRun) { Say ''; Ok '这是 -DryRun 模式，未做改动。'; return }
+    if (-not ($Force -or (Confirm-Action '  确认删除这个悬空联接吗？' 'n'))) { throw '已取消。' }
+
+    Step '2/3 检查进程'
+    Assert-WbExited
+
+    Step '3/3 删除悬空联接'
+    Remove-DirJunction $SourcePath
+    Ok '  已删除悬空联接。'
+    Say ''
+    Say '  接下来：'
+    Say '    - 若想继续迁移，直接重新运行本脚本（不带 -Repair）'
+    Say '    - 若想恢复数据，把备份复制到目标路径后再建联接'
+    Say "  日志：$($script:LogFile)"
+}
+
+# ---------------------------------------------------------------- 入口
+
+try {
+    Say '============================================================'
+    Say '  WorkBuddy Worktrees 目录迁移工具'
+    Say '============================================================'
+    Say "  源目录：$SourcePath"
+    Write-Log "启动：SourcePath=$SourcePath TargetRoot=$TargetRoot Restore=$Restore DryRun=$DryRun"
+
+    if ($Repair) { Invoke-Repair } elseif ($Restore) { Invoke-Restore } else { Invoke-Migrate }
+    exit 0
+} catch {
+    Fail ''
+    Fail ('执行失败：' + $_.Exception.Message)
+    Say "日志：$($script:LogFile)"
+    exit 1
+}

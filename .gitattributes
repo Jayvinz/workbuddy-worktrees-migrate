@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+# 双击启动器必须是 CRLF，否则 cmd.exe 解析异常
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# PowerShell 脚本保持 LF（UTF-8 BOM 由文件本身决定，git 不会改）
+*.ps1 text eol=lf
