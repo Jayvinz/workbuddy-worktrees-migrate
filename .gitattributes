@@ -1,10 +1,10 @@
+# 通用规则放前面，后面的具体规则才能覆盖它（gitattributes 是后匹配者生效）
+* text=auto eol=lf
+
 # 这两个文件的字节必须原样保管：
 #   migrate-worktrees.cmd  需要 CRLF，否则 cmd.exe 解析 if(...) 块可能出错
 #   migrate-worktrees.ps1  需要 UTF-8 BOM，否则 PowerShell 5.1 会读成乱码
-# 用 -text 关掉行尾转换，避免 GitHub 上的 zip 下载拿到 LF 版本。
+# 用 -text 关掉行尾转换，避免从 GitHub 下 zip 拿到 LF 版本。
 *.cmd -text
 *.bat -text
 *.ps1 -text
-
-# 其余文件统一 LF
-* text=auto eol=lf
