@@ -207,16 +207,40 @@ function Remove-DirJunction {
 
 function Remove-RealDirectory {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    if ([bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    # 未开启系统长路径时，Test-Path/Get-Item/Remove-Item 对 >260 字符的路径会误判或失败；
+    # 统一改用 \\?\ 前缀访问，必要时再用 rd 兜底。
+    if ($full.StartsWith('\\?\')) {
+        $longPath = $full
+    } elseif ($full.StartsWith('\\')) {
+        $longPath = '\\?\UNC\' + $full.Substring(2)
+    } else {
+        $longPath = '\\?\' + $full
+    }
+
+    if (-not [System.IO.Directory]::Exists($longPath)) { return }
+
+    try {
+        $attrs = [System.IO.File]::GetAttributes($longPath)
+    } catch {
+        throw "安全检查未通过：无法读取 $Path 的属性（$($_.Exception.Message)）。"
+    }
+    if ([bool]($attrs -band [System.IO.FileAttributes]::ReparsePoint)) {
         throw "安全检查未通过：$Path 是联接/符号链接，已拒绝递归删除。"
     }
+
     try {
-        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $longPath -Recurse -Force -ErrorAction Stop
+        return
     } catch {
-        Write-Log "Remove-Item 失败，改用 .NET 删除: $($_.Exception.Message)" 'WARN'
-        [System.IO.Directory]::Delete($Path, $true)
+        Write-Log "Remove-Item 删除失败，改用 rd 长路径删除: $($_.Exception.Message)" 'WARN'
     }
+
+    & cmd.exe /c ('rd /s /q "{0}"' -f $longPath) 2>$null
+    if ($LASTEXITCODE -eq 0) { return }
+
+    Write-Log "rd 删除返回码 $LASTEXITCODE，回退 .NET 删除" 'WARN'
+    [System.IO.Directory]::Delete($full, $true)
 }
 
 function Get-WbProcesses {
