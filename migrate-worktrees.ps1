@@ -128,20 +128,41 @@ function Format-Size {
 }
 
 # 用 .NET 枚举，兼容超过 260 字符的长路径
+# 大目录枚举可能持续几十秒，按时间间隔打印进度，避免看起来像卡死；
+# Label 用于区分同时在统计的目录（如校验时的源与目标）。
 function Get-TreeStats {
-    param([string]$Path)
+    param(
+        [string]$Path,
+        [string]$Label = '',
+        [double]$ProgressIntervalSeconds = 2.0,
+        [switch]$Quiet
+    )
     $count = 0
     $bytes = [long]0
     if (-not [System.IO.Directory]::Exists($Path)) {
         return [pscustomobject]@{ Count = 0; Bytes = [long]0 }
     }
+    $prefix = if ($Label) { $Label + '：' } else { '' }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextReport = $ProgressIntervalSeconds
     try {
         foreach ($f in [System.IO.Directory]::EnumerateFiles($Path, '*', [System.IO.SearchOption]::AllDirectories)) {
             $count++
             try { $bytes += ([System.IO.FileInfo]::new($f)).Length } catch { }
+            # 每 200 个文件才读一次计时器，统计开销可忽略
+            if ($Quiet -or (($count % 200) -ne 0)) { continue }
+            $sec = $sw.Elapsed.TotalSeconds
+            if ($sec -lt $nextReport) { continue }
+            $nextReport = $sec + $ProgressIntervalSeconds
+            $rate = if ($sec -gt 0) { [long]($count / $sec) } else { 0 }
+            Write-Line ('  {0}已扫描 {1:N0} 个文件 / {2}（{3:N0} 个/秒）' -f $prefix, $count, (Format-Size $bytes), $rate)
         }
     } catch {
-        Write-Log "Get-TreeStats 部分失败: $($_.Exception.Message)" 'WARN'
+        # 静默模式用于复制过程中的轮询，此时目录正在被写入，偶发错误属正常
+        if (-not $Quiet) { Write-Log "Get-TreeStats 部分失败: $($_.Exception.Message)" 'WARN' }
+    }
+    if (-not $Quiet) {
+        Write-Log ("统计完成 $Path :: {0} 个文件 / {1}，用时 {2:N1} 秒" -f $count, (Format-Size $bytes), $sw.Elapsed.TotalSeconds)
     }
     return [pscustomobject]@{ Count = $count; Bytes = $bytes }
 }
@@ -343,19 +364,105 @@ function Assert-TargetOk {
 
 # ---------------------------------------------------------------- 复制与校验
 
+# 把单个参数转成命令行安全形式（包含空白或引号时加引号）
+function ConvertTo-CommandLineArg {
+    param([string]$Value)
+    if ($Value -match '[\s"]') {
+        return '"' + ($Value -replace '"', '\"') + '"'
+    }
+    return $Value
+}
+
+# 复制期间每 PollSeconds 秒统计一次目标目录，按源目录总量算百分比/速率/剩余时间
 function Invoke-RobocopyChecked {
-    param([string]$Src, [string]$Dst)
+    param(
+        [string]$Src,
+        [string]$Dst,
+        [long]$ExpectedCount = 0,
+        [long]$ExpectedBytes = 0,
+        [long]$BaselineCount = 0,
+        [long]$BaselineBytes = 0,
+        [double]$PollSeconds = 2.0
+    )
     $rcArgs = @($Src, $Dst, '/E', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/MT:8')
-    $null = & robocopy @rcArgs 2>&1
-    $code = $LASTEXITCODE
-    Write-Log "robocopy '$Src' -> '$Dst' exit=$code"
-    if ($code -ge 8) { throw "robocopy 复制失败（退出码 $code）。" }
+    $argLine = ($rcArgs | ForEach-Object { ConvertTo-CommandLineArg $_ }) -join ' '
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Command robocopy.exe -ErrorAction Stop).Source
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try {
+        # robocopy 的控制台输出用系统 OEM 代码页，不是脚本设置的 UTF-8
+        $oem = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+        $psi.StandardOutputEncoding = $oem
+        $psi.StandardErrorEncoding = $oem
+    } catch { }
+
+    $showProgress = ($ExpectedBytes -gt 0 -or $ExpectedCount -gt 0)
+    if ($showProgress) {
+        Say ('  开始复制：{0:N0} 个文件 / {1}，每 {2:0.#} 秒刷新一次进度...' -f $ExpectedCount, (Format-Size $ExpectedBytes), $PollSeconds)
+    }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $outTask = $null
+    $errTask = $null
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $null = $proc.Start()
+        # 异步抽取输出，避免 robocopy 写满管道后被阻塞
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+
+        $nextPoll = $PollSeconds
+        while (-not $proc.WaitForExit(250)) {
+            if (-not $showProgress) { continue }
+            $sec = $sw.Elapsed.TotalSeconds
+            if ($sec -lt $nextPoll) { continue }
+            $nextPoll = $sec + $PollSeconds
+            $pollSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $cur = Get-TreeStats -Path $Dst -Quiet
+            # 目标树很大时统计本身就要几秒，按上次耗时放宽间隔，避免轮询占满 IO
+            $nextPoll = $sec + [math]::Max($PollSeconds, $pollSw.Elapsed.TotalSeconds * 2)
+            $doneCount = [long][math]::Max(0, $cur.Count - $BaselineCount)
+            $doneBytes = [long][math]::Max(0, $cur.Bytes - $BaselineBytes)
+            if ($ExpectedBytes -gt 0) {
+                $pct = [int][math]::Round(100.0 * $doneBytes / $ExpectedBytes)
+            } else {
+                $pct = [int][math]::Round(100.0 * $doneCount / [math]::Max([long]1, $ExpectedCount))
+            }
+            $pct = [math]::Min(100, [math]::Max(0, $pct))
+            $rate = if ($sec -gt 0) { $doneBytes / $sec } else { 0 }
+            $eta = if ($ExpectedBytes -gt 0 -and $rate -gt 0) { [long](($ExpectedBytes - $doneBytes) / $rate) } else { -1 }
+            $etaText = if ($eta -ge 1) { '  约剩 {0:N0} 秒' -f $eta } else { '' }
+            Write-Line ('  复制中 {0,3}%  {1:N0}/{2:N0} 个文件  {3} / {4}  {5}/秒{6}' -f `
+                $pct, $doneCount, $ExpectedCount, (Format-Size $doneBytes), (Format-Size $ExpectedBytes), (Format-Size $rate), $etaText)
+        }
+        $proc.WaitForExit()
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
+        $code = $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
+
+    Write-Log ("robocopy '$Src' -> '$Dst' exit=$code 用时 {0:N1} 秒" -f $sw.Elapsed.TotalSeconds)
+    if ($code -ge 8) {
+        # 输出已被重定向，失败时把 robocopy 自己的报错写入日志并提示最后一行
+        $detail = @((($stdout + "`r`n" + $stderr) -split "`r?`n") | Where-Object { $_.Trim() })
+        foreach ($line in $detail) { Write-Log ('  robocopy: ' + $line.Trim()) }
+        if ($detail.Count -gt 0) { Warn ('  robocopy: ' + $detail[-1].Trim()) }
+        throw "robocopy 复制失败（退出码 $code）。完整输出见日志 $($script:LogFile)"
+    }
 }
 
 function Assert-CopyMatches {
     param([string]$Src, [string]$Dst)
-    $a = Get-TreeStats $Src
-    $b = Get-TreeStats $Dst
+    $a = Get-TreeStats -Path $Src -Label '校验源'
+    $b = Get-TreeStats -Path $Dst -Label '校验目标'
     Say ('  源目录：{0} 个文件 / {1}' -f $a.Count, (Format-Size $a.Bytes))
     Say ('  目标  ：{0} 个文件 / {1}' -f $b.Count, (Format-Size $b.Bytes))
     if ($a.Count -ne $b.Count) { throw "文件数量不一致（源 $($a.Count)，目标 $($b.Count)），已中止。" }
@@ -396,15 +503,15 @@ function Invoke-Migrate {
         Say '  2) .\migrate-worktrees.ps1              再迁移到新盘'
         Say ''
         Say ('  当前实际占用统计（目标盘）：')
-        $curStats = Get-TreeStats $cur
+        $curStats = Get-TreeStats -Path $cur -Label '目标盘'
         Say ('    {0} 个文件 / {1}' -f $curStats.Count, (Format-Size $curStats.Bytes))
         return
     }
 
     $stats = [pscustomobject]@{ Count = 0; Bytes = [long]0 }
     if ($srcExists -and -not $isRedirect) {
-        Say '  统计现有文件，请稍候...'
-        $stats = Get-TreeStats $SourcePath
+        Say '  统计现有文件，请稍候（大目录可能需要几十秒，期间会显示进度）...'
+        $stats = Get-TreeStats -Path $SourcePath -Label '源目录'
         Ok ('  源目录：{0}' -f $SourcePath)
         Say ('  现有 {0} 个文件，共 {1}' -f $stats.Count, (Format-Size $stats.Bytes))
     } elseif (-not $srcExists) {
@@ -446,11 +553,13 @@ function Invoke-Migrate {
     if (-not (Confirm-Action '确认开始迁移吗？' 'n')) { throw '已取消。' }
 
     Step '5/6 复制文件'
+    $baseCount = [long]0
+    $baseBytes = [long]0
     if (-not (Test-Path -LiteralPath $target)) {
         $null = New-Item -ItemType Directory -Path $target -Force
         Say "  已创建目标目录：$target"
     } else {
-        $existing = Get-TreeStats $target
+        $existing = Get-TreeStats -Path $target -Label '目标目录'
         if ($existing.Count -gt 0) {
             Warn ('  目标目录已存在且非空：{0} 个文件 / {1}' -f $existing.Count, (Format-Size $existing.Bytes))
             Warn '  如果把源文件合并进去，两边内容会混在一起，可能导致 worktree 状态错乱。'
@@ -471,6 +580,8 @@ function Invoke-Migrate {
                 'c' {
                     Warn '  将执行合并复制。'
                     if (-not (Confirm-Action '  确定继续吗？' 'n')) { throw '已取消。' }
+                    $baseCount = $existing.Count
+                    $baseBytes = $existing.Bytes
                 }
                 default { throw '已取消。' }
             }
@@ -478,7 +589,8 @@ function Invoke-Migrate {
     }
 
     $start = Get-Date
-    Invoke-RobocopyChecked -Src $SourcePath -Dst $target
+    Invoke-RobocopyChecked -Src $SourcePath -Dst $target -ExpectedCount $stats.Count -ExpectedBytes $stats.Bytes `
+        -BaselineCount $baseCount -BaselineBytes $baseBytes
     $elapsed = (Get-Date) - $start
     Ok ('  复制完成，耗时 {0:N0} 秒。' -f $elapsed.TotalSeconds)
 
@@ -569,7 +681,8 @@ function Invoke-Restore {
     }
 
     Step '2/5 统计'
-    $stats = Get-TreeStats $cur
+    Say '  统计待搬回的文件，请稍候（期间会显示进度）...'
+    $stats = Get-TreeStats -Path $cur -Label '待搬回'
     Say ('  待搬回 {0} 个文件，共 {1}' -f $stats.Count, (Format-Size $stats.Bytes))
     $needDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$((Split-Path -Qualifier $SourcePath).TrimEnd('\'))'"
     $need = [long]($stats.Bytes * 1.05) + 200MB
@@ -591,7 +704,7 @@ function Invoke-Restore {
     $stage = "$SourcePath.restore-$($script:Stamp)"
     Say "  暂存到：$stage"
     $null = New-Item -ItemType Directory -Path $stage -Force
-    Invoke-RobocopyChecked -Src $cur -Dst $stage
+    Invoke-RobocopyChecked -Src $cur -Dst $stage -ExpectedCount $stats.Count -ExpectedBytes $stats.Bytes
     Say '  校验中...'
     Assert-CopyMatches -Src $cur -Dst $stage
 
@@ -632,7 +745,7 @@ function Invoke-Repair {
     $targetOk = (-not [string]::IsNullOrWhiteSpace($cur)) -and (Test-Path -LiteralPath $cur)
     if ($targetOk) {
         Ok ('  联接状态正常，指向：{0}' -f $cur)
-        $s = Get-TreeStats $cur
+        $s = Get-TreeStats -Path $cur -Label '联接目标'
         Say ('  其中 {0} 个文件 / {1}' -f $s.Count, (Format-Size $s.Bytes))
         Say '  无需修复。如需换盘，请用 -Restore 还原后再迁移。'
         return
