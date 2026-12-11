@@ -9,6 +9,10 @@
 
     流程：检测进程 -> 选盘 -> 复制 -> 逐项校验 -> 原目录改名 -> 建联接 -> 清理。
 
+    迁移前会检查目标路径下是否存在超过 260 字符的文件：若存在且 Git 长路径
+    （core.longpaths）未开启，会提示并询问是否开启，避免 WorkBuddy 删除
+    worktree 时报 "Filename too long" 并遗留无法删除的孤儿目录。
+
 .PARAMETER SourcePath
     源目录，一般不用改。
 
@@ -139,8 +143,10 @@ function Get-TreeStats {
     )
     $count = 0
     $bytes = [long]0
+    $maxPathLength = 0
+    $longestPath = ''
     if (-not [System.IO.Directory]::Exists($Path)) {
-        return [pscustomobject]@{ Count = 0; Bytes = [long]0 }
+        return [pscustomobject]@{ Count = 0; Bytes = [long]0; MaxPathLength = 0; LongestPath = '' }
     }
     $prefix = if ($Label) { $Label + '：' } else { '' }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -148,6 +154,7 @@ function Get-TreeStats {
     try {
         foreach ($f in [System.IO.Directory]::EnumerateFiles($Path, '*', [System.IO.SearchOption]::AllDirectories)) {
             $count++
+            if ($f.Length -gt $maxPathLength) { $maxPathLength = $f.Length; $longestPath = $f }
             try { $bytes += ([System.IO.FileInfo]::new($f)).Length } catch { }
             # 每 200 个文件才读一次计时器，统计开销可忽略
             if ($Quiet -or (($count % 200) -ne 0)) { continue }
@@ -164,7 +171,7 @@ function Get-TreeStats {
     if (-not $Quiet) {
         Write-Log ("统计完成 $Path :: {0} 个文件 / {1}，用时 {2:N1} 秒" -f $count, (Format-Size $bytes), $sw.Elapsed.TotalSeconds)
     }
-    return [pscustomobject]@{ Count = $count; Bytes = $bytes }
+    return [pscustomobject]@{ Count = $count; Bytes = $bytes; MaxPathLength = $maxPathLength; LongestPath = $longestPath }
 }
 
 function Test-IsRedirect {
@@ -234,6 +241,89 @@ function Confirm-Action {
         }
     }
 }
+
+function Get-GitLongPathsState {
+    param([string]$GitPath)
+    # 读取 core.longpaths 的有效布尔值：global 优先于 system，未设置视为关闭。
+    # 注意：只有显式 true 才算开启；显式 false 仍然关闭。
+    if ([string]::IsNullOrWhiteSpace($GitPath)) { return $null }
+    foreach ($scope in @('--global', '--system')) {
+        $out = & $GitPath config $scope --bool --get core.longpaths 2>$null
+        if ($LASTEXITCODE -eq 0) { return ("$out".Trim() -eq 'true') }
+    }
+    return $false
+}
+
+# 迁移前检查：按「目标目录 + 源目录内的相对路径」估算迁移后的路径长度，
+# 超过 260 且 Git 长路径未开启时告警，并让用户确认是否开启全局长路径。
+# 说明：迁移后 WorkBuddy 看到的路径仍是源路径，但 git 会解析联接得到目标内的
+# 真实路径；WorkBuddy 删除 worktree 用的就是这条真实路径。
+function Confirm-GitLongPaths {
+    param(
+        [string]$SourceRoot,
+        [string]$TargetRoot,
+        [object]$SourceStats,
+        [int]$Threshold = 260
+    )
+    if ($null -eq $SourceStats -or $SourceStats.MaxPathLength -le 0) { return }
+
+    $srcLen = $SourceRoot.TrimEnd('\').Length
+    $tgtRoot = $TargetRoot.TrimEnd('\')
+    $tgtLen = $tgtRoot.Length
+    # 相对路径长度不变，目标路径长度 = 目标根长度 + 源路径长度 - 源根长度
+    $mappedMax = $tgtLen + ($SourceStats.MaxPathLength - $srcLen)
+    if ($mappedMax -le $Threshold) { return }
+
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    $state = Get-GitLongPathsState -GitPath $(if ($git) { $git.Source } else { $null })
+    if ($state -eq $true) {
+        Write-Log ("长路径检查：目标最长路径 {0} 字符，但 core.longpaths 已开启，跳过告警" -f $mappedMax)
+        return
+    }
+
+    $sample = $tgtRoot
+    if ($SourceStats.LongestPath -and $SourceStats.LongestPath.Length -gt $srcLen) {
+        $sample = $tgtRoot + $SourceStats.LongestPath.Substring($srcLen)
+    }
+    Say ''
+    Warn '检测到迁移后目标路径下存在超过 260 字符的文件：'
+    Say ('  示例：{0}' -f $sample)
+    Say ('  最长目标路径：{0} 字符（Git / Windows 默认上限 260）' -f $mappedMax)
+    Say '  影响：WorkBuddy 删除这类 worktree 时，git 会报 "Filename too long"；'
+    Say '        首次失败后 git 已删除注册信息，目录会变成无法再删的孤儿。'
+
+    if ($null -eq $state) {
+        Warn '  未找到 git，无法检测/开启长路径；请安装 Git 后执行：git config --global core.longpaths true'
+        return
+    }
+    if ($DryRun) {
+        Say '  建议迁移前执行：git config --global core.longpaths true'
+        return
+    }
+    if ($Force) {
+        Warn '  -Force 模式不会修改全局 Git 配置；请手动执行：git config --global core.longpaths true'
+        return
+    }
+    if (-not (Confirm-Action '是否现在开启 Git 长路径（git config --global core.longpaths true）？' 'y')) {
+        Warn '  未开启。删除含超长路径的 worktree 仍可能失败。'
+        return
+    }
+
+    & $git.Source config --global core.longpaths true
+    if ($LASTEXITCODE -ne 0) {
+        Warn '  设置失败，请手动执行：git config --global core.longpaths true'
+        return
+    }
+    $now = & $git.Source config --global --bool --get core.longpaths 2>$null
+    if ($LASTEXITCODE -eq 0 -and ("$now".Trim() -eq 'true')) {
+        Ok '  已开启 Git 长路径（core.longpaths=true）。'
+        Write-Log '已设置 git config --global core.longpaths true'
+    } else {
+        Warn '  设置后校验失败，请手动确认：git config --global core.longpaths true'
+    }
+}
+
+
 
 # ---------------------------------------------------------------- 进程检查
 
@@ -529,6 +619,9 @@ function Invoke-Migrate {
     }
     $target = $target.Trim().Trim('"').TrimEnd('\')
     $disk = Assert-TargetOk -SourcePath $SourcePath -TargetPath $target -NeededBytes $needed
+
+    # 迁移前长路径检查：目标路径含 >260 字符文件且 Git 长路径未开启时告警并询问
+    Confirm-GitLongPaths -SourceRoot $SourcePath -TargetRoot $target -SourceStats $stats
 
     Step '3/6 确认迁移方案'
     Say ('  源目录    ：{0}' -f $SourcePath)
